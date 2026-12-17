@@ -9,32 +9,44 @@
  * demo/index_fixed.html and Content-Type: text/html — the app's own
  * page, served where an .ics should have been.
  *
- *     /api/signup                  -> 405 application/json   (function ran)
- *     /api/ical-proxy              -> 400                    (function ran)
- *     /api/calendar/<token>        -> 200 text/html 1116294  (never ran)
- *     /api/calendar/<token>?token= -> 200 text/html 1116294  (never ran)
+ * THE MEASUREMENT THAT SETTLED IT:
  *
- * THE DIFFERENCE IS LITERAL FILE vs DYNAMIC ROUTE. vercel.json carried
+ *     /api/signup                       405 application/json      (ran)
+ *     /api/calendar/<token>             200 text/html  1116294    (never ran)
+ *     /api/calendar/<token>.ics         200 text/html  1116294    (never ran)
+ *     /api/calendar/[token]?token=<t>   200 text/calendar  1918   (RAN)
  *
- *     { "source": "/api/(.*)", "destination": "/api/$1" }
+ * The last line is the whole diagnosis. The handler is fine. On this
+ * project Vercel does not do dynamic-route matching for a bare api/
+ * directory: "[token]" is a LITERAL path segment, not a parameter. So
+ * /api/calendar/<token> matches no file, falls through to the "/(.*)"
+ * catch-all, and is handed the single-page app.
  *
- * a rewrite to itself, added to stop the "/(.*)" catch-all swallowing
- * the API. A rewrite DESTINATION resolves against literal files only —
- * it does not re-derive dynamic route parameters. /api/signup found
- * api/signup.js and worked. /api/calendar/<token> found no literal
- * file, fell through to the catch-all, and was served the SPA.
+ * WHAT MAKES IT WORK. A rewrite that keeps the bracketed path literal
+ * and carries the token in the QUERY STRING, which Vercel does
+ * substitute:
+ *
+ *     /api/calendar/:token  ->  /api/calendar/[token]?token=:token
+ *
+ * 897 removed an earlier attempt whose destination was the bare
+ * "/api/calendar/[token]" with no query string. That failed for a
+ * reason worth keeping straight: not because the destination stayed
+ * literal — that part is wanted — but because the token was dropped on
+ * the way, so the handler had nothing to look up and 404'd. The ?token=
+ * fallback it reads (api/calendar/[token].js) exists for exactly this.
  *
  * WHAT IT COST. Nothing announces a feed that returns a web page: a
  * channel parses zero events and quietly believes the property is
- * free. HostEase Pro had not published a calendar to Airbnb,
- * Booking.com or LekkeSlaap for as long as the rewrite had been there.
- * last_served_at was NULL on all six per-channel tokens — not because
- * nobody had pasted them, but because nothing was ever served. 897
- * fixed this same class of bug once already and the comment at the top
- * of api/calendar/[token].js records it. It came back by another route.
+ * free. HostEase Pro published no calendar to Airbnb, Booking.com or
+ * LekkeSlaap for as long as this had been true, so blocks made in the
+ * app never reached a channel and a booking on one channel never
+ * blocked the others through HEP. last_served_at was NULL on all six
+ * per-channel tokens from 944 — not because they were never pasted,
+ * but because nothing was ever served. Imports INTO HEP were
+ * unaffected and kept working, which is why the gap stayed invisible.
  *
- * This test pins the routing, not the handler. The handler is covered
- * by test_ical_feed_shape.mjs and test_ical_feeds.js.
+ * This test pins the routing, not the handler. The handler's output is
+ * covered by test_ical_feed_shape.mjs and test_ical_feeds.js.
  *
  * Run: node scripts/tests/test_outbound_feed_route.js
  */
@@ -50,64 +62,70 @@ const ok = (name, cond, detail) => {
 
 const vercel = JSON.parse(fs.readFileSync(path.join(ROOT, 'vercel.json'), 'utf8'));
 const rewrites = vercel.rewrites || [];
+const at = (src) => rewrites.findIndex(r => r.source === src);
 
 console.log('\nThe route exists on disk\n');
 
 ok('api/calendar/[token].js is present',
    fs.existsSync(path.join(ROOT, 'api', 'calendar', '[token].js')),
-   'the only dynamic API route in the project; the feed has no other home');
+   'the only dynamic-looking API route in the project; the feed has no other home');
 
-console.log('\nNothing shadows a dynamic API route\n');
+console.log('\nA token in the path reaches the handler\n');
 
-// A rewrite whose source matches /api/<anything> and whose destination
-// is itself under /api/ cannot resolve a bracketed filename, so it
-// sends every dynamic API path to whatever matches next.
-const selfApi = rewrites.filter(r =>
-  /^\/api\b/.test(r.source) &&
-  /^\/api\b/.test(r.destination) &&
-  /[(:*]/.test(r.source));
+const tokenRule = rewrites.find(r => /^\/api\/calendar\/:[A-Za-z]/.test(r.source));
+ok('a /api/calendar/:token rewrite exists', !!tokenRule,
+   'without it the path matches no file and the catch-all serves the app page');
 
-ok('no pattern rewrite from /api/... back into /api/...',
-   selfApi.length === 0,
-   selfApi.map(r => `${r.source} -> ${r.destination}`).join('; ') +
-   '  (a rewrite destination resolves literal files only, never [token])');
+if (tokenRule) {
+  ok('it keeps the bracketed filename literal',
+     /\/api\/calendar\/\[token\]/.test(tokenRule.destination),
+     tokenRule.destination + '  ([token] is a real file here, not a parameter)');
+  ok('it carries the token in the query string',
+     /\?token=:[A-Za-z]/.test(tokenRule.destination),
+     tokenRule.destination + '  (897: a destination without ?token= drops it and 404s)');
+  ok('the captured name matches on both sides',
+     tokenRule.destination.includes(':' + tokenRule.source.split(':')[1]),
+     `${tokenRule.source} -> ${tokenRule.destination}`);
+}
 
-// 897's version of the same bug: naming the bracketed file directly.
-const bracketed = rewrites.filter(r => /\[[^\]]+\]/.test(r.destination));
-ok('no rewrite points at a bracketed filename',
-   bracketed.length === 0,
-   bracketed.map(r => `${r.source} -> ${r.destination}`).join('; ') +
-   '  (Vercel rewrites to that path literally; it does not substitute)');
+console.log('\nThe named .ics aliases resolve the same way\n');
 
-console.log('\nThe catch-all stays last, and only last\n');
+const aliases = rewrites.filter(r => /^\/api\/calendar\/[a-z]+\.ics$/.test(r.source));
+ok('both property aliases are present', aliases.length === 2,
+   aliases.map(r => r.source).join(', ') || 'none found');
+for (const a of aliases) {
+  ok(`${a.source} targets [token] with a hex ?token=`,
+     /^\/api\/calendar\/\[token\]\?token=[a-f0-9]{32}$/.test(a.destination),
+     a.destination);
+  ok(`${a.source} is matched before the generic :token rule`,
+     tokenRule ? at(a.source) < at(tokenRule.source) : false,
+     'otherwise ":token" captures "speranta.ics", which is not a token');
+}
 
-const catchAllAt = rewrites.findIndex(r => r.source === '/(.*)');
+console.log('\nNothing downstream can swallow it\n');
+
+const catchAllAt = at('/(.*)');
 ok('a catch-all to the app page exists', catchAllAt !== -1,
    'without it a deep link into the SPA 404s');
 ok('the catch-all is the final rewrite',
    catchAllAt === rewrites.length - 1,
    `found at index ${catchAllAt} of ${rewrites.length}; anything after it is dead`);
-ok('the catch-all serves the app, not an API path',
-   catchAllAt === -1 || !/^\/api\b/.test(rewrites[catchAllAt].destination));
-
-console.log('\nThe named .ics aliases still point somewhere real\n');
-
-const aliases = rewrites.filter(r => /^\/api\/calendar\/.+\.ics$/.test(r.source));
-ok('both property aliases are present', aliases.length === 2,
-   aliases.map(r => r.source).join(', ') || 'none found');
-for (const a of aliases) {
-  ok(`${a.source} targets a 32-char hex token`,
-     /^\/api\/calendar\/[a-f0-9]{32}$/.test(a.destination),
-     a.destination);
+if (tokenRule) {
+  ok('the calendar rule is matched before the catch-all',
+     at(tokenRule.source) < catchAllAt);
+  const apiPass = at('/api/(.*)');
+  ok('the /api passthrough does not precede the calendar rule',
+     apiPass === -1 || apiPass > at(tokenRule.source),
+     'a destination of /api/$1 resolves literal files only, so it would shadow [token]');
 }
 
-console.log('\nThe handler still accepts what the URLs hand it\n');
+console.log('\nThe handler still accepts what these URLs hand it\n');
 
 const handler = fs.readFileSync(path.join(ROOT, 'api', 'calendar', '[token].js'), 'utf8');
+ok('a ?token= query form is read', /searchParams\.get\(['"]token['"]\)/.test(handler),
+   'the rewrite above delivers the token this way and no other');
 ok('a trailing .ics is stripped before lookup', /\\\.ics\$/i.test(handler),
    'Booking.com will not accept an import URL that does not end in .ics');
-ok('a ?token= query form is still honoured', /searchParams\.get\(['"]token['"]\)/.test(handler),
-   'the fallback that survives a routing change like this one');
 
 console.log('');
 if (fail.length) {
