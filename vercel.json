@@ -12,11 +12,19 @@
   "rewrites": [
     {
       "source": "/api/calendar/speranta.ics",
-      "destination": "/api/calendar/0b73fedde75a0359afd1316d725c4bb2"
+      "destination": "/api/calendar/[token]?token=0b73fedde75a0359afd1316d725c4bb2"
     },
     {
       "source": "/api/calendar/tvhouse.ics",
-      "destination": "/api/calendar/032033befd126a303fa3284ab36baccd"
+      "destination": "/api/calendar/[token]?token=032033befd126a303fa3284ab36baccd"
+    },
+    {
+      "source": "/api/calendar/:token",
+      "destination": "/api/calendar/[token]?token=:token"
+    },
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/$1"
     },
     {
       "source": "/domestic.html",
