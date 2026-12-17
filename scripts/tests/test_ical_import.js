@@ -255,10 +255,32 @@ console.log('\n── A deleted booking stays deleted ──');
 ok('the update no longer forces is_active back on',
    !/const updates = \{ is_active: true \};/.test(src) &&
    /const updates = \{\};/.test(src));
-ok('a deactivated row is skipped outright',
-   /if \(existing\.is_active === false\) \{ out\.skipped\+\+; continue; \}/.test(src));
-ok('and the lookups fetch is_active so that check has something to read',
-   (src.match(/select=id,status,guest_name,number_of_guests,source_uid,is_active/g) || []).length === 3);
+// ── BUT ONLY FOR THE STAY THAT WAS DELETED ───────────────────────
+//
+// This used to read `if (existing.is_active === false) { skip }` and
+// nothing else. On 17 December that dropped Shireen Loggenberg, who was
+// asleep in Speranta Flat at the time: Booking.com had re-issued UID
+// 23393bfd...@booking.com over 14-18 Dec, and Frank Olyn's row — 14-17
+// Dec, same UID, deactivated on 23 November when the owner said he had
+// cancelled — caught the event on every single run.
+//
+// Second miss of this shape. Marek Hladlik went the same way in November.
+// Deleting a booking means "this stay is gone", not "never mention this
+// reservation number again".
+ok('a deactivated row is skipped only when the dates match too',
+   /existing\.check_in_date === evt\.check_in_date/.test(src) &&
+   /existing\.check_out_date === evt\.check_out_date/.test(src) &&
+   /if \(sameStay\) \{ out\.skipped\+\+; continue; \}/.test(src));
+ok('a re-issued period releases the dead row\'s UID and is inserted',
+   /source_uid: null/.test(src) && /existing = null;/.test(src),
+   'otherwise the deleted row keeps swallowing the event every sync');
+ok('releasing the UID does not reactivate the deleted booking',
+   !/source_uid: null,\s*is_active/.test(src));
+ok('the release is skipped on a dry run',
+   /if \(!dry && matchedByUid/.test(src),
+   'a dry run must do every fetch, parse and match, and write nothing');
+ok('and the lookups fetch is_active and the dates so those checks have something to read',
+   (src.match(/select=id,status,guest_name,number_of_guests,source_uid,is_active,check_in_date,check_out_date/g) || []).length === 3);
 // Finding `existing` is what stops a deleted row being re-inserted as a
 // fresh duplicate instead — skipping only works because the match happened.
 ok('skipping happens after the match, so no duplicate replaces it',
