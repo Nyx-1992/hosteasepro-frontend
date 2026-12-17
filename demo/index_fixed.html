@@ -6505,6 +6505,10 @@ async function syncICalFeeds(silent = false) {
   // shown, not silent: "the channel is still publishing this" is the whole
   // reason a deleted booking looks like it came back.
   let totalSkipped = 0;
+  // Counted apart from totalNew on purpose: it means a platform published new
+  // dates under the reservation number of a booking somebody had deleted. The
+  // run that hid Shireen Loggenberg would have shown this instead of nothing.
+  let totalReissued = 0;
 
   for (const feed of ICAL_FEEDS) {
     try {
@@ -6528,15 +6532,16 @@ async function syncICalFeeds(silent = false) {
         let existing = null;
         if (evt.uid) {
           const { data: byUid } = await db.from('bookings')
-            .select('id, status, total_amount, guest_name, is_active, source_uid')
+            .select('id, status, total_amount, guest_name, is_active, source_uid, check_in_date, check_out_date')
             .eq('source_uid', evt.uid)
             .limit(1);
           if (byUid && byUid.length > 0) existing = byUid;
         }
+        const matchedByUid = !!(existing && existing.length);
         // ── Step 2: Fallback — match by dates + property + platform ──────────
         if (!existing || !existing.length) {
           const { data: byDates } = await db.from('bookings')
-            .select('id, status, total_amount, guest_name, is_active, source_uid')
+            .select('id, status, total_amount, guest_name, is_active, source_uid, check_in_date, check_out_date')
             .eq('property_id', feed.property_id)
             .eq('check_in_date', evt.check_in_date)
             .eq('check_out_date', evt.check_out_date)
@@ -6556,7 +6561,7 @@ async function syncICalFeeds(silent = false) {
         let matchedByOverlap = false;
         if ((!existing || !existing.length) && evt.status === 'blocked') {
           const { data: byOverlap } = await db.from('bookings')
-            .select('id, status, total_amount, guest_name, is_active, source_uid')
+            .select('id, status, total_amount, guest_name, is_active, source_uid, check_in_date, check_out_date')
             .eq('property_id', feed.property_id)
             .eq('platform', feed.platform)
             .eq('status', 'blocked')
@@ -6593,8 +6598,47 @@ async function syncICalFeeds(silent = false) {
           // can only have come from a person or a repair — and both meant it.
           // Skipping rather than updating is deliberate: having found the row
           // is what stops it being re-inserted as a fresh duplicate instead.
-          if (ex.is_active === false) { totalSkipped++; continue; }
+          //
+          // ══ FOR THE STAY THAT WAS DELETED, AND NO OTHER ═══════════════════
+          //
+          // 17 Dec: Booking.com Pulse showed Shireen Loggenberg as "Currently
+          // staying" at Speranta Flat. She was in no sync, under any name. The
+          // feed carried her — a 14-18 Dec period under UID
+          // 23393bfd...@booking.com — and so did Frank Olyn's row: 14-17 Dec,
+          // same UID, deactivated on 23 November when the owner said he had
+          // cancelled. Booking.com had re-issued that UID over new dates. This
+          // line matched it, saw is_active === false and dropped the event on
+          // every run, while a guest slept in the flat.
+          //
+          // Second miss of this exact shape; it hid Marek Hladlik mid-stay in
+          // November too. Both times the dead row and the live event were
+          // different stays and the rule never looked at the dates.
+          //
+          // Deleting a booking means "this stay is gone", not "never mention
+          // this reservation number again". Same period: still deleted.
+          // Different period: not what they deleted, and swallowing it loses
+          // a guest.
+          if (ex.is_active === false) {
+            const sameStay = ex.check_in_date === evt.check_in_date &&
+                             ex.check_out_date === evt.check_out_date;
+            if (sameStay) { totalSkipped++; continue; }
 
+            // Take the dead row's claim on the UID away first, or it catches
+            // this event again on every sync and the insert below just makes a
+            // second row it can never reach. The deleted booking is otherwise
+            // left exactly as it is.
+            if (matchedByUid && evt.uid && ex.source_uid === evt.uid) {
+              const { error: relErr } = await db.from('bookings')
+                .update({ source_uid: null }).eq('id', ex.id);
+              if (relErr) console.warn('[iCal] could not release re-issued UID:', relErr.message);
+            }
+            totalReissued++;
+            existing = null;   // fall through and insert it as the new stay
+          }
+        }
+
+        if (existing && existing.length > 0) {
+          const ex = existing[0];
           // ── UPDATE: preserve manually-edited data; always apply cancellation ──
           const updates = {};
           // Matched via the overlap fallback, not an exact UID/date match —
@@ -6799,7 +6843,7 @@ async function syncICalFeeds(silent = false) {
   // sync status hidden — console only
   const total_feeds = ICAL_FEEDS.length;
   const succeeded = total_feeds - errors;
-  const msg = `iCal: ${totalNew} new · ${totalUpdated} updated${totalReleased?` · ${totalReleased} released`:''}${totalCancelled?` · ${totalCancelled} cancelled`:''}${totalSkipped?` · ${totalSkipped} deleted (still in feed)`:''} · ${succeeded}/${total_feeds} feeds OK${errors?' ('+errors+' failed — check console)':''}`;
+  const msg = `iCal: ${totalNew} new · ${totalUpdated} updated${totalReleased?` · ${totalReleased} released`:''}${totalCancelled?` · ${totalCancelled} cancelled`:''}${totalSkipped?` · ${totalSkipped} deleted (still in feed)`:''}${totalReissued?` · ${totalReissued} re-issued over a deleted booking`:''} · ${succeeded}/${total_feeds} feeds OK${errors?' ('+errors+' failed — check console)':''}`;
   if (!silent || totalNew > 0) toast(msg, errors > 0 ? 'info' : 'success');
   console.log('[iCal sync]', msg);
   renderSyncHealth();

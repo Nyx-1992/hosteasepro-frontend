@@ -64,6 +64,56 @@ ok('the skip is counted, not silent',
    /totalSkipped\s*\+\+/.test(htmlCode) && /totalSkipped\s*\?/.test(htmlCode),
    'a deleted booking still in the feed must be reported in the sync summary');
 
+console.log('\n…but only for the stay that was deleted\n');
+
+// 17 Dec. Booking.com Pulse showed Shireen Loggenberg "Currently staying" at
+// Speranta Flat. She was in no sync. The feed carried her as a 14-18 Dec
+// period under UID 23393bfd...@booking.com — and so did Frank Olyn's row:
+// 14-17 Dec, same UID, deactivated on 23 November when the owner said he had
+// cancelled. Booking.com re-issues a UID over new dates. The guard above
+// matched it, read is_active === false, and dropped the event on every run.
+//
+// Second time this shape has hidden a guest mid-stay; Marek Hladlik was the
+// first, in November. Both times the dead row and the live event were
+// different stays, and the guard never compared their dates.
+
+ok('cron compares the dates before skipping',
+   /check_in_date\s*===\s*evt\.check_in_date/.test(cronCode) &&
+   /check_out_date\s*===\s*evt\.check_out_date/.test(cronCode),
+   'the server importer skips on identity alone again — a re-issued UID over ' +
+   'new dates will be swallowed, guest and all');
+
+ok('Sync button compares the dates before skipping',
+   /check_in_date\s*===\s*evt\.check_in_date/.test(htmlCode) &&
+   /check_out_date\s*===\s*evt\.check_out_date/.test(htmlCode),
+   'the browser importer skips on identity alone again');
+
+ok('cron releases the dead row\'s claim on a re-issued UID',
+   /source_uid:\s*null/.test(cronCode),
+   'without this the deleted row keeps catching the event every sync and the ' +
+   'new one is never reachable');
+
+ok('Sync button releases the dead row\'s claim on a re-issued UID',
+   /source_uid:\s*null/.test(htmlCode),
+   'without this the deleted row keeps catching the event every sync');
+
+// Scoped to the release statement itself. `is_active: true` is legitimate
+// elsewhere in both files — it is on the row built for a brand-new insert.
+const releaseBody = (code) => {
+  const i = code.indexOf('source_uid: null');
+  if (i < 0) return '';
+  const open = code.lastIndexOf('{', i);
+  return code.slice(open, code.indexOf('}', i) + 1);
+};
+ok('neither importer reactivates the deleted booking to do it',
+   !/is_active/.test(releaseBody(cronCode)) && !/is_active/.test(releaseBody(htmlCode)),
+   'the deleted stay stays deleted; only its hold on the UID is given up');
+
+ok('a re-issued period is counted separately from a plain new booking',
+   /reissued\s*\+\+|reissued:\s*0/.test(cronCode) && /totalReissued\s*\+\+/.test(htmlCode),
+   'a platform writing new dates over a deleted reservation is worth seeing in ' +
+   'the run output — the sync that hid Shireen reported nothing at all');
+
 console.log('\nTouching is not overlapping\n');
 
 // A stay ending the day another begins shares no night with it. lte/gte

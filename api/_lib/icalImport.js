@@ -336,7 +336,11 @@ const enc = encodeURIComponent;
 // ── ONE FEED ──────────────────────────────────────────────────────
 
 export async function importFeed(key, feed, { ownerNames = [], dry = false } = {}) {
-  const out = { feed: feed.property_name + ' · ' + feed.platform, events: 0, created: 0, updated: 0, skipped: 0, errors: [] };
+  // `reissued` is counted apart from `created` on purpose: it means a
+  // platform published new dates under the UID of a booking somebody had
+  // deleted. That is worth being able to see in a run's output, because it
+  // is the shape that hid a guest who was in the house (see below).
+  const out = { feed: feed.property_name + ' · ' + feed.platform, events: 0, created: 0, updated: 0, skipped: 0, reissued: 0, errors: [] };
 
   let text;
   try {
@@ -367,15 +371,16 @@ export async function importFeed(key, feed, { ownerNames = [], dry = false } = {
       if (evt.uid) {
         const byUid = await q(key,
           `bookings?source_uid=eq.${enc(evt.uid)}&org_id=eq.${feed.org_id}` +
-          `&select=id,status,guest_name,number_of_guests,source_uid,is_active&limit=1`);
+          `&select=id,status,guest_name,number_of_guests,source_uid,is_active,check_in_date,check_out_date&limit=1`);
         if (byUid.length) existing = byUid[0];
       }
+      const matchedByUid = !!existing;
 
       if (!existing) {
         const byDates = await q(key,
           `bookings?property_id=eq.${feed.property_id}&check_in_date=eq.${evt.check_in_date}` +
           `&check_out_date=eq.${evt.check_out_date}&platform=eq.${enc(evt.platform)}` +
-          `&select=id,status,guest_name,number_of_guests,source_uid,is_active&limit=1`);
+          `&select=id,status,guest_name,number_of_guests,source_uid,is_active,check_in_date,check_out_date&limit=1`);
         if (byDates.length) existing = byDates[0];
       }
 
@@ -423,7 +428,7 @@ export async function importFeed(key, feed, { ownerNames = [], dry = false } = {
           (evt.ambiguousStatus ? `&status=in.(blocked,confirmed)` : `&status=eq.blocked`) +
           `&is_active=eq.true` +
           `&check_in_date=lt.${evt.check_out_date}&check_out_date=gt.${evt.check_in_date}` +
-          `&select=id,status,guest_name,number_of_guests,source_uid,is_active&limit=1`);
+          `&select=id,status,guest_name,number_of_guests,source_uid,is_active,check_in_date,check_out_date&limit=1`);
         if (byOverlap.length) { existing = byOverlap[0]; matchedByOverlap = true; }
       }
 
@@ -443,7 +448,48 @@ export async function importFeed(key, feed, { ownerNames = [], dry = false } = {
         // booking should not be quietly maintained in the background, and
         // finding `existing` here is what stops the row being re-inserted
         // as a fresh duplicate instead.
-        if (existing.is_active === false) { out.skipped++; continue; }
+        //
+        // ══ FOR THE STAY THAT WAS DELETED, AND NO OTHER ═════════════
+        //
+        // 17 December. Booking.com Pulse showed Shireen Loggenberg as
+        // "Currently staying" at Speranta Flat. She was in no sync, under
+        // any name. The feed carried her: a 14-18 Dec period under UID
+        // 23393bfd...@booking.com. So did an old row — Frank Olyn,
+        // 14-17 Dec, same UID, deactivated on 23 November when the owner
+        // said he had cancelled. Booking.com had re-issued that UID over
+        // new dates. The line below matched it, read is_active === false,
+        // and skipped the event on every run for weeks, while a guest
+        // slept in the flat.
+        //
+        // That is this rule's SECOND miss of the same shape: it also hid
+        // Marek Hladlik mid-stay in November. Both times the deactivated
+        // row and the live event were different stays, and the rule could
+        // not tell them apart because it never looked at the dates.
+        //
+        // So compare them. A human deleting a booking means "this stay is
+        // gone", not "never speak of this reservation number again". If
+        // the feed publishes the SAME period, that is the stay they
+        // removed and it stays removed. If it publishes a DIFFERENT one,
+        // that is not what they deleted, and swallowing it loses a guest.
+        if (existing.is_active === false) {
+          const sameStay = existing.check_in_date === evt.check_in_date &&
+                           existing.check_out_date === evt.check_out_date;
+          if (sameStay) { out.skipped++; continue; }
+
+          // Different dates. Take the dead row's claim on the UID away
+          // first, or it goes on catching this event every sync and the
+          // insert below just makes a second row it will never reach.
+          // The deleted booking itself is left exactly as it is.
+          if (!dry && matchedByUid && evt.uid && existing.source_uid === evt.uid) {
+            await patch(key, `bookings?id=eq.${existing.id}`,
+                        { source_uid: null, updated_at: new Date().toISOString() });
+          }
+          out.reissued++;
+          existing = null;   // fall through and insert it as the new stay
+        }
+      }
+
+      if (existing) {
 
         const updates = {};
         if (matchedByOverlap) {
