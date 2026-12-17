@@ -52,40 +52,59 @@ const dest = (s) => (vercel.rewrites.find(r => r.source === s) || {}).destinatio
 //     /api/calendar/:token  ->  /api/calendar/[token]
 //
 // Vercel does not substitute :token into a bracketed destination; it
-// rewrites to that path LITERALLY. Every feed HEP hands out is
-// /api/calendar/<token>.ics, so every one of them reached the endpoint
-// with a last path segment of "[token]", failed its hex test and returned
-// 404.
+// rewrites to that path LITERALLY. So the endpoint was reached with a
+// last path segment of "[token]", failed its hex test and 404'd.
 //
-// Booking.com reads a 404 as a feed with no events in it and carried on
-// selling nights the owner had blocked for herself. She could not stay in
-// her own flat.
+// 897 drew the wrong conclusion from that and deleted the rule, on the
+// belief recorded here that "Vercel's own file-system routing maps
+// /api/calendar/anything onto [token].js with the path intact, which is
+// all that was ever needed." THAT BELIEF IS FALSE on this project, and
+// these lines asserted it for seven weeks. Measured on production,
+// 17 December:
 //
-// AND THIS FILE ASSERTED THE BROKEN LINE HAD TO BE THERE — "a tokenised
-// route exists" was green throughout. Without the rewrite, Vercel's own
-// file-system routing maps /api/calendar/anything onto [token].js with
-// the path intact, which is all that was ever needed.
-ok('the rewrite that swallowed the token is gone',
-   idx('/api/calendar/:token') < 0);
-ok('nothing else rewrites a calendar path to a literal bracket',
-   !vercel.rewrites.some(r => String(r.destination).includes('[')));
-// File-system routing only gets a look in because /api/(.*) passes the
-// path through ahead of the catch-all that serves the app shell.
-ok('/api/(.*) still passes API paths through untouched',
+//     /api/signup                       405 application/json      (ran)
+//     /api/calendar/<token>.ics         200 text/html  1116294    (never ran)
+//     /api/calendar/[token]?token=<t>   200 text/calendar  1918   (RAN)
+//
+// There is no dynamic-route matching for a bare api/ directory here:
+// "[token]" is a literal path segment. /api/calendar/<token> matched no
+// file, fell through to the "/(.*)" catch-all, and was served 1.1 MB of
+// the app's own page as text/html. Booking.com called it an invalid iCal
+// URL. Airbnb and LekkeSlaap said nothing and parsed zero events, which
+// is how a calendar that publishes nothing stays invisible.
+//
+// The shape that works keeps the bracket literal — it is the real file —
+// and passes the token in the QUERY STRING, which Vercel does substitute.
+// The endpoint has read ?token= all along for exactly this.
+const tokenRule = vercel.rewrites.find(r => /^\/api\/calendar\/:[A-Za-z]/.test(r.source));
+ok('a /api/calendar/:token rewrite exists', !!tokenRule);
+ok('it keeps the bracketed filename literal',
+   /\/api\/calendar\/\[token\]/.test((tokenRule || {}).destination || ''));
+ok('it carries the token in the query string, not the path',
+   /\?token=:[A-Za-z]/.test((tokenRule || {}).destination || ''));
+ok('it is matched before the catch-all app route',
+   !!tokenRule && idx(tokenRule.source) < idx('/(.*)'));
+// Behind the calendar rules, so unknown API paths 404 instead of being
+// handed the app shell. Ahead of them it would shadow [token], because a
+// rewrite destination resolves literal files only.
+ok('/api/(.*) still passes other API paths through untouched',
    dest('/api/(.*)') === '/api/$1');
-ok('and it is matched before the catch-all app route',
+ok('and it is matched after the calendar rule, before the catch-all',
+   !!tokenRule && idx(tokenRule.source) < idx('/api/(.*)') &&
    idx('/api/(.*)') < idx('/(.*)'));
 
 // The legacy URLs are live on three booking platforms and cannot 404.
-// They are not tokens, so they need an explicit mapping.
+// They are not tokens, so they need an explicit mapping — resolved the
+// same way, and ahead of :token or it would capture "speranta.ics".
 ok('the legacy Speranta URL still resolves', idx('/api/calendar/speranta.ics') >= 0);
 ok('the legacy TV House URL still resolves', idx('/api/calendar/tvhouse.ics') >= 0);
-ok('the legacy URLs point at real 32-hex tokens',
-   /^\/api\/calendar\/[a-f0-9]{32}$/.test(dest('/api/calendar/speranta.ics') || '') &&
-   /^\/api\/calendar\/[a-f0-9]{32}$/.test(dest('/api/calendar/tvhouse.ics') || ''));
-ok('the legacy URLs are matched before the generic /api passthrough',
-   idx('/api/calendar/speranta.ics') < idx('/api/(.*)') &&
-   idx('/api/calendar/tvhouse.ics') < idx('/api/(.*)'));
+ok('the legacy URLs point at [token] with a real 32-hex ?token=',
+   /^\/api\/calendar\/\[token\]\?token=[a-f0-9]{32}$/.test(dest('/api/calendar/speranta.ics') || '') &&
+   /^\/api\/calendar\/\[token\]\?token=[a-f0-9]{32}$/.test(dest('/api/calendar/tvhouse.ics') || ''));
+ok('the legacy URLs are matched before the generic :token rule',
+   !!tokenRule &&
+   idx('/api/calendar/speranta.ics') < idx(tokenRule.source) &&
+   idx('/api/calendar/tvhouse.ics') < idx(tokenRule.source));
 
 // ── The endpoint ──────────────────────────────────────────────────
 console.log('\n── The endpoint ──');
